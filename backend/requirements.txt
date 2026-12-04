@@ -1,0 +1,30 @@
+# Web & API
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+httpx>=0.27.2
+
+# Database & Config
+sqlalchemy>=2.0.35
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+python-dotenv>=1.0.1
+
+# Google Gemini AI SDK
+google-genai>=1.0.0
+
+# Media Ingestion, Transcription & Vision
+yt-dlp[default]>=2024.10.0
+faster-whisper>=1.2.1
+av>=14.0.0
+opencv-python-headless>=4.10.0.84
+mediapipe>=0.10.14
+pillow>=10.4.0
+pypdf>=5.0.0
+
+# Auto-Pilot Scheduling & RSS
+apscheduler>=3.10.4
+feedparser>=6.0.11
+
+# Web Overlay Renderer
+playwright>=1.48.0

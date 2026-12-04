@@ -1,0 +1,54 @@
+# Secrets & Cookies
+.env
+.env.*
+!.env.example
+**/cookies.txt
+**/*cookies*.txt
+**/*client_secret*.json
+*.pem
+*.key
+
+# Databases & Backups
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+storage/backups/
+
+# User Media, Models, Caches & Browsers
+storage/*
+!storage/.gitkeep
+!storage/README.md
+backend/storage/
+
+assets/retention/*
+!assets/retention/.gitkeep
+!assets/retention/README.md
+assets/music/*
+!assets/music/.gitkeep
+!assets/music/README.md
+assets/sfx/*
+!assets/sfx/.gitkeep
+!assets/sfx/README.md
+assets/emoji/*
+backend/assets/
+
+# Environments & Build Artifacts
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# IDE, Logs & OS
+.vscode/
+*.log
+.DS_Store
+Thumbs.db
