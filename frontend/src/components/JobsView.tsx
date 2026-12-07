@@ -1,5 +1,7 @@
-import { RefreshCw, XCircle } from 'lucide-react'
+import { useState } from 'react'
+import { RefreshCw, Terminal, XCircle } from 'lucide-react'
 import { cancelJob, retryJob, type Job } from '../api/client'
+import { LiveJobTracker } from './LiveJobTracker'
 
 interface JobsViewProps {
   jobs: Job[]
@@ -7,6 +9,8 @@ interface JobsViewProps {
 }
 
 export function JobsView({ jobs, onRefresh }: JobsViewProps) {
+  const [inspectedJobId, setInspectedJobId] = useState<number | null>(null)
+  const inspectedJob = jobs.find((j) => j.id === inspectedJobId) ?? null
   async function handleRetry(id: number) {
     await retryJob(id)
     onRefresh()
@@ -68,6 +72,13 @@ export function JobsView({ jobs, onRefresh }: JobsViewProps) {
                   <td className="px-4 py-3 text-xs text-zinc-400">{job.source_minutes.toFixed(2)}m</td>
                   <td className="px-4 py-3 text-xs text-zinc-400">{job.processing_seconds.toFixed(1)}s</td>
                   <td className="px-4 py-3 flex items-center gap-2">
+                    <button
+                      onClick={() => setInspectedJobId(inspectedJobId === job.id ? null : job.id)}
+                      className="px-2 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs inline-flex items-center gap-1"
+                      title="Inspect live logs"
+                    >
+                      <Terminal className="h-3 w-3 text-amber-400" /> Logs
+                    </button>
                     {(job.status === 'failed' || job.status === 'interrupted' || job.status === 'cancelled') && (
                       <button
                         onClick={() => handleRetry(job.id)}
@@ -91,6 +102,7 @@ export function JobsView({ jobs, onRefresh }: JobsViewProps) {
           </tbody>
         </table>
       </div>
+      {inspectedJob && <LiveJobTracker job={inspectedJob} />}
     </div>
   )
 }

@@ -75,8 +75,8 @@ def backup_sqlite_database() -> dict[str, Any]:
     src_db = Path(db_url.replace("sqlite:///", "", 1))
     if not src_db.exists():
         jclipe_db = (ROOT_DIR / "jclipe.db").resolve()
-        legacy_db = (ROOT_DIR / "cliptica.db").resolve()
-        src_db = jclipe_db if jclipe_db.exists() else legacy_db
+        cliptica_db = (ROOT_DIR / "cliptica.db").resolve()
+        src_db = jclipe_db if jclipe_db.exists() else cliptica_db
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     dest_db = (settings.storage_dir / "backups" / f"jclipe_{ts}.db").resolve()

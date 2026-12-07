@@ -7,23 +7,30 @@ import {
   Link2,
   Loader2,
   Sparkles,
+  Trash2,
   Upload,
   XCircle,
 } from 'lucide-react'
 import {
   batchClipAction,
+  deleteProject,
   exportClip,
   ingestProject,
   renderClipsBatch,
   retranscribeProject,
   retryJob,
   updateClip,
+  type CaptionStudioOptions,
   type Clip,
+  type FramingMode,
+  type HealthStatus,
   type Job,
   type Project,
   type StylePack,
 } from '../api/client'
+import { CaptionStudioPanel } from './CaptionStudioPanel'
 import { ClipPreviewPlayer } from './ClipPreviewPlayer'
+import { LiveJobTracker } from './LiveJobTracker'
 import { PublishPackModal } from './PublishPackModal'
 import {
   ASPECT_RATIO_PRESETS,
@@ -36,6 +43,7 @@ interface StudioViewProps {
   projects: Project[]
   clips: Clip[]
   jobs: Job[]
+  health?: HealthStatus | null
   stylePacks?: StylePack[]
   selectedProjectId: number | null
   onSelectProject: (id: number | null) => void
@@ -49,10 +57,22 @@ function formatTime(sec: number): string {
   return `${m}:${s.toString().padStart(2, '0')}`
 }
 
+function parseTimestampToSeconds(raw: string): number {
+  const clean = raw.trim()
+  if (!clean) return 0
+  if (/^\d+(\.\d+)?$/.test(clean)) return Math.max(0, parseFloat(clean))
+  const parts = clean.split(':').map((p) => parseFloat(p))
+  if (parts.some((n) => Number.isNaN(n) || n < 0)) return 0
+  if (parts.length === 2) return parts[0] * 60 + parts[1]
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2]
+  return 0
+}
+
 export function StudioView({
   projects,
   clips,
   jobs,
+  health = null,
   stylePacks = [],
   selectedProjectId,
   onSelectProject,
@@ -67,16 +87,46 @@ export function StudioView({
   const [aspectRatio, setAspectRatio] = useState<AspectRatioId>('9:16')
   const [contentType, setContentType] = useState<GenreId>('podcast')
   const [language, setLanguage] = useState('auto')
+  const [transcriptionProvider, setTranscriptionProvider] = useState<string>(
+    () => localStorage.getItem('jclipe_transcription_provider') || 'auto'
+  )
+  const [windowStartInput, setWindowStartInput] = useState('00:00')
+  const [windowDuration, setWindowDuration] = useState<number>(1200)
+  const [framing, setFraming] = useState<FramingMode>(
+    () => (localStorage.getItem('jclipe_framing_mode') as FramingMode) || 'smart_framing'
+  )
+  const [captionOptions, setCaptionOptions] = useState<CaptionStudioOptions>(() => {
+    try {
+      const saved = localStorage.getItem('jclipe_caption_options')
+      if (saved) return JSON.parse(saved)
+    } catch {
+      // ignore invalid JSON
+    }
+    return {
+      caption_style: 'auto',
+      caption_position: 'lower',
+      caption_glow: false,
+      caption_emoji: false,
+      headline_text: '',
+      headline_style: 'none',
+      headline_color: '#FFE000',
+    }
+  })
   const [proofread, setProofread] = useState(true)
   const [autoRender, setAutoRender] = useState(false)
   const [splitRetention, setSplitRetention] = useState(false)
   const [clipRatios, setClipRatios] = useState<Record<number, AspectRatioId>>({})
   const [selectedClipIds, setSelectedClipIds] = useState<number[]>([])
   const [publishPackClip, setPublishPackClip] = useState<Clip | null>(null)
+  const [projectToDelete, setProjectToDelete] = useState<Project | null>(null)
+  const [deletingProjectId, setDeletingProjectId] = useState<number | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const activeJobs = jobs.filter((j) => j.status === 'queued' || j.status === 'processing')
+  const trackedAnalyzeJob =
+    jobs.find((j) => j.job_type === 'analyze' && (j.status === 'queued' || j.status === 'processing')) ??
+    (selectedProjectId ? jobs.find((j) => j.project_id === selectedProjectId && j.job_type === 'analyze') : null)
 
   async function handleIngest(e: React.FormEvent) {
     e.preventDefault()
@@ -94,6 +144,19 @@ export function StudioView({
     fd.append('aspect_ratio', aspectRatio)
     fd.append('content_type', contentType)
     fd.append('language', language)
+    fd.append('transcription_provider', transcriptionProvider)
+    fd.append('window_start', String(parseTimestampToSeconds(windowStartInput)))
+    fd.append('window_duration', String(windowDuration))
+    fd.append('framing', framing)
+    fd.append('caption_style', captionOptions.caption_style)
+    fd.append('caption_position', captionOptions.caption_position)
+    fd.append('caption_glow', String(captionOptions.caption_glow))
+    fd.append('caption_emoji', String(captionOptions.caption_emoji))
+    if (captionOptions.headline_text.trim()) {
+      fd.append('headline_text', captionOptions.headline_text.trim())
+    }
+    fd.append('headline_style', captionOptions.headline_style)
+    fd.append('headline_color', captionOptions.headline_color)
     fd.append('proofread', String(proofread))
     fd.append('auto_render', String(autoRender))
     fd.append('split_retention', String(splitRetention))
@@ -121,7 +184,7 @@ export function StudioView({
   }
 
   async function handleExport(clipId: number, ratio: AspectRatioId) {
-    await exportClip(clipId, ratio)
+    await exportClip(clipId, ratio, { ...captionOptions, framing })
     onRefresh()
   }
 
@@ -135,6 +198,24 @@ export function StudioView({
     setSelectedClipIds((prev) =>
       prev.includes(clipId) ? prev.filter((id) => id !== clipId) : [...prev, clipId]
     )
+  }
+
+  async function handleConfirmDeleteProject() {
+    if (!projectToDelete) return
+    const targetId = projectToDelete.id
+    setDeletingProjectId(targetId)
+    try {
+      await deleteProject(targetId)
+      if (selectedProjectId === targetId) {
+        onSelectProject(null)
+      }
+      setProjectToDelete(null)
+      onRefresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete project')
+    } finally {
+      setDeletingProjectId(null)
+    }
   }
 
   async function handleBatchRender() {
@@ -299,6 +380,48 @@ export function StudioView({
           </div>
         </div>
 
+        <CaptionStudioPanel
+          value={captionOptions}
+          onChange={(next) => {
+            setCaptionOptions(next)
+            localStorage.setItem('jclipe_caption_options', JSON.stringify(next))
+          }}
+          framing={framing}
+          onChangeFraming={(next) => {
+            setFraming(next)
+            localStorage.setItem('jclipe_framing_mode', next)
+          }}
+          gameplayAssetsCount={health?.gameplay_assets_count ?? 0}
+          previewProjectId={selectedProjectId}
+        />
+
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <div className="flex items-center gap-2">
+            <label className="text-zinc-400">Start clipping from</label>
+            <input
+              type="text"
+              value={windowStartInput}
+              onChange={(e) => setWindowStartInput(e.target.value)}
+              placeholder="00:00"
+              className="w-24 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-100 font-mono"
+              title="MM:SS or HH:MM:SS"
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <label className="text-zinc-400">Window length</label>
+            <select
+              value={windowDuration}
+              onChange={(e) => setWindowDuration(Number(e.target.value))}
+              className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-200"
+            >
+              <option value={600}>10 min</option>
+              <option value={1200}>20 min</option>
+              <option value={1800}>30 min</option>
+              <option value={0}>Full video</option>
+            </select>
+          </div>
+        </div>
+
         {error && (
           <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2">
             {error}
@@ -316,6 +439,29 @@ export function StudioView({
               <option value="auto">Language: Auto-Detect</option>
               <option value="ar">Language: Arabic (AR)</option>
               <option value="en">Language: English (EN)</option>
+            </select>
+            <select
+              value={transcriptionProvider}
+              onChange={(e) => {
+                setTranscriptionProvider(e.target.value)
+                localStorage.setItem('jclipe_transcription_provider', e.target.value)
+              }}
+              className="px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-200"
+              title="Transcription Provider"
+            >
+              <option value="auto">Transcription: Auto (Recommended)</option>
+              <option value="deepgram">
+                Deepgram (Online - Fast){health?.providers ? (health.providers.deepgram ? ' · Ready' : ' · Not Configured') : ''}
+              </option>
+              <option value="whisper_cpp">
+                Whisper.cpp (Local GPU){health?.providers ? (health.providers.whisper_cpp ? ' · Ready' : ' · Not Configured') : ''}
+              </option>
+              <option value="groq">
+                Groq Whisper (Online){health?.providers ? (health.providers.groq ? ' · Ready' : ' · Not Configured') : ''}
+              </option>
+              <option value="faster_whisper">
+                Faster-Whisper (Local CPU) · Ready
+              </option>
             </select>
             <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer select-none">
               <input
@@ -356,18 +502,35 @@ export function StudioView({
         </div>
       </form>
 
+      {/* Live Pipeline Stepper & Console */}
+      {trackedAnalyzeJob && <LiveJobTracker job={trackedAnalyzeJob} />}
+
       {/* Projects Filter Bar */}
       <div className="space-y-3">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-semibold text-zinc-300">Projects ({projects.length})</h3>
-          {selectedProjectId !== null && (
-            <button
-              onClick={() => onSelectProject(null)}
-              className="text-xs text-amber-400 hover:underline"
-            >
-              Show all clips
-            </button>
-          )}
+          <div className="flex items-center gap-3">
+            {selectedProjectId !== null && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const p = projects.find((x) => x.id === selectedProjectId)
+                    if (p) setProjectToDelete(p)
+                  }}
+                  className="text-xs text-rose-400 hover:text-rose-300 inline-flex items-center gap-1"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> Delete Selected Project
+                </button>
+                <button
+                  onClick={() => onSelectProject(null)}
+                  className="text-xs text-amber-400 hover:underline"
+                >
+                  Show all clips
+                </button>
+              </>
+            )}
+          </div>
         </div>
         <div className="flex flex-wrap gap-2">
           {projects.map((p) => {
@@ -391,11 +554,25 @@ export function StudioView({
                       : 'bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
                 }`}
               >
-                <div className="font-medium truncate max-w-[240px] flex items-center gap-1.5">
-                  <span className="truncate">{p.title}</span>
-                  <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] text-amber-300 shrink-0">
-                    {getGenreLabel(p.content_type)}
-                  </span>
+                <div className="font-medium truncate max-w-[240px] flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 truncate">
+                    <span className="truncate">{p.title}</span>
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] text-amber-300 shrink-0">
+                      {getGenreLabel(p.content_type)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={deletingProjectId === p.id}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setProjectToDelete(p)
+                    }}
+                    className="p-1 rounded hover:bg-rose-500/20 text-zinc-500 hover:text-rose-300 shrink-0 disabled:opacity-40"
+                    title="Delete project"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
                 <div className="text-[11px] text-zinc-400 mt-0.5 flex items-center justify-between gap-2">
                   <div>
@@ -408,7 +585,7 @@ export function StudioView({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation()
-                        retranscribeProject(p.id, p.language, true).then(onRefresh)
+                        retranscribeProject(p.id, p.language, true, transcriptionProvider).then(onRefresh)
                       }}
                       className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] text-zinc-200"
                       title="Re-run upgraded Whisper + AI proofread without re-downloading"
@@ -607,7 +784,12 @@ export function StudioView({
                     </div>
 
                     {/* Instant Source Preview Player + Word-Synced Captions + Quick Trim */}
-                    <ClipPreviewPlayer clip={clip} preset={preset} onRefresh={onRefresh} />
+                    <ClipPreviewPlayer
+                      clip={clip}
+                      project={projects.find((p) => p.id === clip.project_id) ?? null}
+                      preset={preset}
+                      onRefresh={onRefresh}
+                    />
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800/80">
@@ -681,6 +863,38 @@ export function StudioView({
           onClose={() => setPublishPackClip(null)}
           onRefresh={onRefresh}
         />
+      )}
+
+      {projectToDelete && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-zinc-900 border border-zinc-800 p-6 space-y-4">
+            <h3 className="text-base font-bold text-zinc-100 flex items-center gap-2">
+              <Trash2 className="h-4 w-4 text-rose-400" /> Delete Project?
+            </h3>
+            <p className="text-xs text-zinc-300 leading-relaxed">
+              Are you sure you want to delete <strong>{projectToDelete.title}</strong>? This will permanently remove the project, all generated clips, job history, and associated local media files from <code className="text-zinc-400">./storage/</code>.
+            </p>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={deletingProjectId !== null}
+                onClick={() => setProjectToDelete(null)}
+                className="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingProjectId !== null}
+                onClick={handleConfirmDeleteProject}
+                className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {deletingProjectId !== null ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                {deletingProjectId !== null ? 'Deleting...' : 'Delete Permanently'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   )

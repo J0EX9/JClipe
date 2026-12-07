@@ -5,17 +5,18 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app import models, schemas
+from app.config import ROOT_DIR, get_settings
 from app.database import get_db
 from app.services.aspect_ratios import ASPECT_RATIOS, resolve_aspect_ratio
 from app.services.brief_parser import save_and_parse_brief
 from app.services.genres import resolve_genre
-from app.services.ingestion import save_upload_file
-from app.services.job_runner import enqueue_clip_render, enqueue_project_pipeline
+from app.services.ingestion import get_framing_preview_path, save_upload_file
+from app.services.job_runner import cancel_job, enqueue_clip_render, enqueue_project_pipeline
 
 router = APIRouter(prefix="/api", tags=["pipeline"])
 
@@ -44,8 +45,19 @@ def ingest_project(
     content_type: str = Form("podcast"),
     language: str = Form("auto"),
     proofread: bool = Form(True),
+    transcription_provider: str = Form("auto"),
     auto_render: bool = Form(False),
     split_retention: bool = Form(False),
+    caption_style: str = Form("auto"),
+    caption_position: str = Form("lower"),
+    caption_glow: bool = Form(False),
+    caption_emoji: bool = Form(False),
+    headline_text: Optional[str] = Form(None),
+    headline_style: str = Form("none"),
+    headline_color: str = Form("#FFE000"),
+    window_start: float = Form(0.0),
+    window_duration: float = Form(1200.0),
+    framing: str = Form("smart_framing"),
     file: Optional[UploadFile] = File(None),
     brief_file: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
@@ -99,12 +111,33 @@ def ingest_project(
     db.commit()
     db.refresh(project)
 
+    caption_options = {
+        "caption_style": (caption_style or "auto").strip() or "auto",
+        "caption_position": (caption_position or "lower").strip() or "lower",
+        "caption_glow": bool(caption_glow),
+        "caption_emoji": bool(caption_emoji),
+        "headline_text": (headline_text or "").strip(),
+        "headline_style": (headline_style or "none").strip() or "none",
+        "headline_color": (headline_color or "#FFE000").strip() or "#FFE000",
+    }
+
+    clean_window_start = max(0.0, float(window_start or 0.0))
+    clean_window_duration = max(0.0, float(window_duration or 0.0))
+    clean_framing = (framing or "smart_framing").strip().lower()
+
     job = models.Job(
         job_type="analyze",
         status="queued",
         progress=0.0,
         project_id=project.id,
         source_minutes=round(duration / 60.0, 2),
+        payload_json={
+            "transcription_provider": transcription_provider,
+            "caption_options": caption_options,
+            "window_start": clean_window_start,
+            "window_duration": clean_window_duration,
+            "framing": clean_framing,
+        },
     )
     db.add(job)
     db.commit()
@@ -116,6 +149,11 @@ def ingest_project(
         auto_render=auto_render,
         proofread=proofread,
         default_layout_mode="split_retention" if split_retention else None,
+        transcription_provider=transcription_provider,
+        caption_options=caption_options,
+        window_start=clean_window_start,
+        window_duration=clean_window_duration,
+        framing=clean_framing,
     )
 
     return {
@@ -124,11 +162,83 @@ def ingest_project(
     }
 
 
+def _safe_delete_storage_file(raw_path: Optional[str], storage_dir: Path) -> None:
+    """Delete a file only if it resolves strictly inside STORAGE_DIR; ignore missing files."""
+    if not raw_path:
+        return
+    p = Path(raw_path)
+    if not p.is_absolute():
+        p = ROOT_DIR / raw_path.lstrip("/")
+    try:
+        resolved = p.resolve()
+        storage_root = storage_dir.resolve()
+        if resolved.is_relative_to(storage_root) and resolved != storage_root:
+            resolved.unlink(missing_ok=True)
+    except (FileNotFoundError, OSError, ValueError):
+        pass
+
+
+@router.get("/projects/{project_id}", response_model=schemas.ProjectRead)
+def get_project(project_id: int, db: Session = Depends(get_db)):
+    project = db.get(models.Project, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return project
+
+
+@router.delete("/projects/{project_id}")
+def delete_project(project_id: int, db: Session = Depends(get_db)):
+    """Cancel active jobs, delete project & child DB records, and safely clean storage files."""
+    project = db.get(models.Project, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    # 1. Cancel any active/queued jobs for this project to release Windows file locks
+    active_jobs = (
+        db.query(models.Job)
+        .filter(models.Job.project_id == project_id)
+        .filter(models.Job.status.in_(["queued", "processing", "running"]))
+        .all()
+    )
+    for j in active_jobs:
+        cancel_job(j.id)
+
+    # 2. Collect associated file paths before deleting DB records
+    paths_to_delete: list[Optional[str]] = [project.file_path, project.brief_path]
+    clip_ids: list[int] = []
+    for clip in project.clips:
+        clip_ids.append(clip.id)
+        paths_to_delete.append(clip.render_path)
+        tl = clip.timeline_json or {}
+        pack = tl.get("publish_pack") or {}
+        for thumb in pack.get("thumbnails") or []:
+            paths_to_delete.append(thumb)
+
+    # 3. Delete jobs and project (cascades to clips, publications, snapshots) inside transaction
+    if clip_ids:
+        db.query(models.Job).filter(
+            (models.Job.project_id == project_id) | (models.Job.clip_id.in_(clip_ids))
+        ).delete(synchronize_session=False)
+    else:
+        db.query(models.Job).filter(models.Job.project_id == project_id).delete(synchronize_session=False)
+
+    db.delete(project)
+    db.commit()
+
+    # 4. Safely unlink files strictly inside STORAGE_DIR
+    storage_dir = get_settings().storage_dir
+    for raw_p in paths_to_delete:
+        _safe_delete_storage_file(raw_p, storage_dir)
+
+    return {"status": "deleted", "project_id": project_id}
+
+
 @router.post("/projects/{project_id}/retranscribe")
 def retranscribe_project(
     project_id: int,
     language: Optional[str] = Form(None),
     proofread: bool = Form(True),
+    transcription_provider: str = Form("auto"),
     db: Session = Depends(get_db),
 ):
     """Re-run transcription and moment-finding on an existing project without re-downloading."""
@@ -149,16 +259,38 @@ def retranscribe_project(
         progress=0.0,
         project_id=project.id,
         source_minutes=round(project.duration_seconds / 60.0, 2),
+        payload_json={"transcription_provider": transcription_provider},
     )
     db.add(job)
     db.commit()
     db.refresh(job)
 
-    enqueue_project_pipeline(project.id, job.id, auto_render=False, proofread=proofread)
+    enqueue_project_pipeline(
+        project.id,
+        job.id,
+        auto_render=False,
+        proofread=proofread,
+        transcription_provider=transcription_provider,
+    )
     return {
         "project": schemas.ProjectRead.model_validate(project),
         "job": schemas.JobRead.model_validate(job),
     }
+
+
+@router.get("/projects/{project_id}/framing-preview")
+def get_project_framing_preview(project_id: int, db: Session = Depends(get_db)):
+    """Serve the cached 360p silent framing preview MP4, or 404 source_not_ready while preparing."""
+    project = db.get(models.Project, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    preview_path = get_framing_preview_path(project_id)
+    if not preview_path.exists() or preview_path.stat().st_size == 0:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "source_not_ready", "message": "Preview clip is still preparing."},
+        )
+    return FileResponse(preview_path, media_type="video/mp4")
 
 
 @router.get("/projects/{project_id}/stream")
@@ -253,14 +385,46 @@ def update_clip(clip_id: int, payload: schemas.ClipUpdate, db: Session = Depends
 
 
 @router.post("/clips/{clip_id}/export", response_model=schemas.JobRead)
-def export_clip(clip_id: int, aspect_ratio: Optional[str] = None, db: Session = Depends(get_db)):
-    """Queue a reframed MP4 export for a clip in its selected aspect ratio."""
+def export_clip(
+    clip_id: int,
+    aspect_ratio: Optional[str] = None,
+    caption_style: Optional[str] = None,
+    caption_position: Optional[str] = None,
+    caption_glow: Optional[bool] = None,
+    caption_emoji: Optional[bool] = None,
+    headline_text: Optional[str] = None,
+    headline_style: Optional[str] = None,
+    headline_color: Optional[str] = None,
+    framing: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """Queue a reframed MP4 export for a clip in its selected aspect ratio & Caption Studio style."""
     clip = db.get(models.Clip, clip_id)
     if not clip:
         raise HTTPException(status_code=404, detail="Clip not found")
     if aspect_ratio is not None:
         clip.aspect_ratio = resolve_aspect_ratio(aspect_ratio).id
-        db.commit()
+
+    tl = dict(clip.timeline_json or {})
+    if caption_style is not None:
+        tl["caption_style"] = caption_style
+        tl["caption_preset"] = caption_style
+    if caption_position is not None:
+        tl["caption_position"] = caption_position
+    if caption_glow is not None:
+        tl["caption_glow"] = caption_glow
+    if caption_emoji is not None:
+        tl["caption_emoji"] = caption_emoji
+    if headline_text is not None:
+        tl["headline_text"] = headline_text
+    if headline_style is not None:
+        tl["headline_style"] = headline_style
+    if headline_color is not None:
+        tl["headline_color"] = headline_color
+    if framing is not None:
+        tl["framing"] = framing
+    clip.timeline_json = tl
+    db.commit()
 
     job = models.Job(
         job_type="render",
@@ -292,5 +456,16 @@ def retry_job(job_id: int, db: Session = Depends(get_db)):
     if job.job_type == "render" and job.clip_id:
         enqueue_clip_render(job.clip_id, job.id)
     elif job.project_id:
-        enqueue_project_pipeline(job.project_id, job.id)
+        payload = job.payload_json or {}
+        prov = payload.get("transcription_provider", "auto")
+        cap_opts = payload.get("caption_options")
+        enqueue_project_pipeline(
+            job.project_id,
+            job.id,
+            transcription_provider=prov,
+            caption_options=cap_opts,
+            window_start=float(payload.get("window_start") or 0.0),
+            window_duration=float(payload.get("window_duration") if payload.get("window_duration") is not None else 1200.0),
+            framing=str(payload.get("framing") or "smart_framing"),
+        )
     return job

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import random
 import shutil
 import subprocess
 import uuid
@@ -18,6 +19,8 @@ from mediapipe.tasks.python.core.base_options import BaseOptions
 from app.config import ensure_directories, get_settings
 from app.services.aspect_ratios import resolve_aspect_ratio
 from app.services.hw_encoder import get_video_encoder_args
+from app.services.job_logger import log_current_job
+from app.services.process_control import check_cancelled, register_process, run_cancellable_subprocess, unregister_process
 
 BLAZE_FACE_URL = (
     "https://storage.googleapis.com/mediapipe-models/face_detector/"
@@ -294,6 +297,159 @@ def _compose_split_dual(frame: np.ndarray, target_w: int, target_h: int) -> np.n
     return np.vstack([top_panel, bot_panel])
 
 
+FRAMING_MODES = (
+    "smart_framing",
+    "face_track",
+    "blurred_backdrop",
+    "letterbox",
+    "variety_pack",
+    "split_gameplay",
+)
+VARIETY_PACK_SEQUENCE = ("smart_framing", "face_track", "blurred_backdrop", "letterbox")
+_GAMEPLAY_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
+
+
+def resolve_framing_mode(framing: Optional[str], clip_index: int = 0) -> str:
+    """Normalize framing mode and resolve 'variety_pack' across clip_index."""
+    mode = (framing or "smart_framing").strip().lower()
+    if mode == "variety_pack":
+        return VARIETY_PACK_SEQUENCE[clip_index % len(VARIETY_PACK_SEQUENCE)]
+    if mode not in FRAMING_MODES:
+        return "smart_framing"
+    return mode
+
+
+def get_gameplay_assets() -> list[Path]:
+    """Return list of gameplay video files in storage/assets/gameplay/."""
+    settings = get_settings()
+    gp_dir = (settings.storage_dir / "assets" / "gameplay").resolve()
+    gp_dir.mkdir(parents=True, exist_ok=True)
+    return sorted(
+        p for p in gp_dir.iterdir() if p.is_file() and p.suffix.lower() in _GAMEPLAY_EXTS
+    )
+
+
+def pick_random_gameplay_clip() -> Optional[Path]:
+    assets = get_gameplay_assets()
+    return random.choice(assets) if assets else None
+
+
+def build_framing_filtergraph(
+    framing_mode: str,
+    width: int = 1080,
+    height: int = 1920,
+    has_gameplay: bool = False,
+) -> str:
+    """Build the FFmpeg filter_complex graph for any of the 6 framing modes."""
+    mode = (framing_mode or "smart_framing").strip().lower()
+    if mode == "split_gameplay" and has_gameplay:
+        top_h = (height // 2) // 2 * 2
+        bot_h = height - top_h
+        return (
+            f"[0:v]scale={width}:{top_h}:force_original_aspect_ratio=increase,crop={width}:{top_h}[top_v];"
+            f"[1:v]scale={width}:{bot_h}:force_original_aspect_ratio=increase,crop={width}:{bot_h}[bot_v];"
+            f"[top_v][bot_v]vstack=inputs=2,setsar=1[vout]"
+        )
+    if mode == "blurred_backdrop" or (mode == "split_gameplay" and not has_gameplay):
+        return (
+            f"[0:v]split[bg][fg];"
+            f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},gblur=sigma=28[bg_b];"
+            f"[fg]scale={width}:-2:force_original_aspect_ratio=decrease[fg_s];"
+            f"[bg_b][fg_s]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]"
+        )
+    if mode == "letterbox":
+        return (
+            f"[0:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[vout]"
+        )
+    # smart_framing / face_track / variety_pack center-crop fallback
+    return (
+        f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},setsar=1[vout]"
+    )
+
+
+def _detect_face_in_segment(source_path: Path, start_time: float, end_time: float) -> bool:
+    """Quickly sample up to 6 frames in [start_time, end_time] to see if a clear face is present."""
+    cap = cv2.VideoCapture(str(source_path))
+    if not cap.isOpened():
+        return False
+    tracker = ActiveSpeakerTracker(1920, 1080)
+    try:
+        dur = max(0.5, end_time - start_time)
+        samples = 6
+        hits = 0
+        for i in range(samples):
+            t = start_time + (dur * (i + 0.5) / samples)
+            cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            tracker.frame_h, tracker.frame_w = frame.shape[:2]
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            if tracker._detect_faces(rgb, gray):
+                hits += 1
+                if hits >= 2:
+                    return True
+        return hits >= 1
+    except Exception:
+        return False
+    finally:
+        cap.release()
+        tracker.close()
+
+
+def _render_ffmpeg_framing(
+    source_path: Path,
+    start_time: float,
+    end_time: float,
+    target_w: int,
+    target_h: int,
+    mode: str,
+    gameplay_path: Optional[Path] = None,
+) -> Path:
+    """Render blurred_backdrop, letterbox, or split_gameplay directly via FFmpeg + HW encoder."""
+    ensure_directories()
+    settings = get_settings()
+    out_path = (settings.renders_dir if hasattr(settings, "renders_dir") else (settings.storage_dir / "renders")) / f"reframed_{uuid.uuid4().hex}.mp4"
+    out_path = out_path.resolve()
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    duration = max(0.5, end_time - start_time)
+
+    has_gp = mode == "split_gameplay" and gameplay_path is not None and gameplay_path.exists()
+    filtergraph = build_framing_filtergraph(mode, width=target_w, height=target_h, has_gameplay=has_gp)
+
+    cmd = [ffmpeg, "-y", "-ss", f"{start_time:.3f}", "-t", f"{duration:.3f}", "-i", str(source_path)]
+    if has_gp and gameplay_path is not None:
+        cmd.extend(["-stream_loop", "-1", "-i", str(gameplay_path)])
+    cmd.extend(
+        [
+            "-filter_complex",
+            filtergraph,
+            "-map",
+            "[vout]",
+            "-map",
+            "0:a?",
+            *get_video_encoder_args(),
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ]
+    )
+    res = run_cancellable_subprocess(cmd, text=True, timeout=600)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg framing ({mode}) failed: {(res.stderr or '')[-600:]}")
+    return out_path
+
+
 def render_reframed_clip(
     source_path: Path,
     start_time: float,
@@ -306,6 +462,8 @@ def render_reframed_clip(
     layout_mode: str = "auto",
     facecam_corner: str = "top-right",
     split_ratio: str = "50/50",
+    framing: Optional[str] = None,
+    clip_index: int = 0,
 ) -> Path | tuple[Path, float]:
     """Crop/reframe source video to the target aspect ratio and export MP4 via FFmpeg."""
     ensure_directories()
@@ -322,6 +480,29 @@ def render_reframed_clip(
         top_frac = ratio_map.get(split_ratio, 0.50)
         target_h = max(2, int(round(target_h * top_frac)) // 2 * 2)
     target_ar = target_w / target_h
+
+    if framing and layout_mode in ("auto", "", None):
+        mode = resolve_framing_mode(framing, clip_index=clip_index)
+        if mode == "split_gameplay":
+            gp = pick_random_gameplay_clip()
+            if gp is None:
+                log_current_job(
+                    "split_gameplay selected but storage/assets/gameplay/ is empty; falling back to blurred_backdrop",
+                    level="warn",
+                )
+                print("[Framing] split_gameplay selected but storage/assets/gameplay/ is empty; falling back to blurred_backdrop", flush=True)
+                mode = "blurred_backdrop"
+            else:
+                ff_out = _render_ffmpeg_framing(source_path, start_time, end_time, target_w, target_h, mode, gameplay_path=gp)
+                return (ff_out, 11.0) if return_face_safe_y else ff_out
+        elif mode == "smart_framing":
+            if not _detect_face_in_segment(source_path, start_time, end_time):
+                ff_out = _render_ffmpeg_framing(source_path, start_time, end_time, target_w, target_h, "blurred_backdrop")
+                return (ff_out, 11.0) if return_face_safe_y else ff_out
+        if mode in ("blurred_backdrop", "letterbox"):
+            ff_out = _render_ffmpeg_framing(source_path, start_time, end_time, target_w, target_h, mode)
+            safe_y = 6.0 if mode == "letterbox" else 11.0
+            return (ff_out, safe_y) if return_face_safe_y else ff_out
 
     cap = cv2.VideoCapture(str(source_path))
     if not cap.isOpened():
@@ -413,6 +594,7 @@ def render_reframed_clip(
 
     stderr_file = tempfile.TemporaryFile()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=stderr_file)
+    register_process(proc)
     total_frames = int(round(duration * fps))
     frame_idx = 0
     recorded_x1s: list[int] = []
@@ -420,6 +602,8 @@ def render_reframed_clip(
     face_safe_y = float(cached_track.get("face_safe_y", 11.0)) if cached_track else 11.0
     try:
         while frame_idx < total_frames:
+            if frame_idx % 15 == 0:
+                check_cancelled()
             ok, frame = cap.read()
             if not ok:
                 break
@@ -473,6 +657,7 @@ def render_reframed_clip(
                 except Exception:
                     pass
     finally:
+        unregister_process(proc)
         cap.release()
         if tracker is not None:
             tracker.close()

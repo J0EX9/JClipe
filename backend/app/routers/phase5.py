@@ -18,6 +18,7 @@ from app.database import SessionLocal, get_db
 from app.services.ai_router import ai_router
 from app.services.aspect_ratios import resolve_aspect_ratio
 from app.services.hw_encoder import detect_working_hw_encoder
+from app.services.job_logger import get_job_snapshot, wait_for_job_update
 from app.services.job_runner import cancel_job, enqueue_clip_render
 from app.services.notifications import (
     get_notifications_config,
@@ -57,11 +58,57 @@ def cancel_queued_job(job_id: int, db: Session = Depends(get_db)):
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     cancel_job(job_id)
-    if job.status in ("queued", "processing"):
-        job.status = "cancelled"
-        job.error_message = "Cancelled by user"
-        db.commit()
+    db.refresh(job)
     return {"ok": True, "id": job.id, "status": job.status}
+
+
+@router.get("/jobs/{job_id}/logs")
+def get_job_logs(job_id: int):
+    """Return persisted/live stage, progress, and logs for a specific job."""
+    snap = get_job_snapshot(job_id)
+    if snap.get("status") == "not_found":
+        raise HTTPException(status_code=404, detail="Job not found")
+    return snap
+
+
+@router.get("/jobs/{job_id}/events")
+async def stream_job_events(job_id: int):
+    """SSE endpoint replaying existing logs and streaming live stage/progress/log updates."""
+
+    async def event_gen():
+        sent_seq = 0
+        last_key = None
+        for _ in range(900):
+            snap = get_job_snapshot(job_id)
+            if snap.get("status") == "not_found":
+                yield f"data: {json.dumps({'type': 'error', 'message': 'Job not found'})}\n\n"
+                break
+
+            new_logs = [entry for entry in snap["logs"] if int(entry.get("seq", 0)) > sent_seq]
+            if new_logs:
+                sent_seq = max(int(e.get("seq", 0)) for e in new_logs)
+
+            state_key = (snap["status"], snap["current_stage"], snap["stage_detail"], snap["progress"], sent_seq)
+            if state_key != last_key or new_logs:
+                last_key = state_key
+                payload = {
+                    "type": "update",
+                    "job_id": job_id,
+                    "status": snap["status"],
+                    "current_stage": snap["current_stage"],
+                    "stage_detail": snap["stage_detail"],
+                    "progress": snap["progress"],
+                    "new_logs": new_logs,
+                }
+                yield f"data: {json.dumps(payload)}\n\n"
+
+            if snap["status"] in ("completed", "failed", "cancelled"):
+                yield f"data: {json.dumps({'type': 'done', 'status': snap['status']})}\n\n"
+                break
+
+            await asyncio.to_thread(wait_for_job_update, job_id, 1.0)
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
 
 
 # --- Batch Actions ---
@@ -164,7 +211,7 @@ def download_publish_pack_zip(clip_id: int, db: Session = Depends(get_db)):
     return Response(
         content=zip_bytes,
         media_type="application/zip",
-        headers={"Content-Disposition": f"attachment; filename=clip_{clip.id}_publish_pack.zip"},
+        headers={"Content-Disposition": f"attachment; filename=jclipe_clip_{clip.id}_publish_pack.zip"},
     )
 
 
@@ -205,6 +252,7 @@ def get_system_health(ping_ai: bool = False):
 
     whisper_cache = (settings.models_dir / "whisper").resolve()
     hf_cache = (settings.models_dir / "huggingface").resolve()
+    wcpp_bin, wcpp_model = settings.resolve_whisper_cpp_paths()
 
     return {
         "ffmpeg": {"available": bool(ffmpeg_path), "hw_encoder": hw_enc or "libx264 (CPU)", "hwaccel_setting": settings.ffmpeg_hwaccel},
@@ -221,6 +269,9 @@ def get_system_health(ping_ai: bool = False):
             "ping_result": ai_ping,
         },
         "transcription": {
+            "whisper_cpp_available": wcpp_bin.exists() and wcpp_model.exists(),
+            "whisper_cpp_bin_exists": wcpp_bin.exists(),
+            "whisper_cpp_model_exists": wcpp_model.exists(),
             "groq_configured": bool(settings.groq_api_key.strip()),
             "local_model": settings.whisper_model,
             "local_cache_exists": whisper_cache.exists() or hf_cache.exists(),

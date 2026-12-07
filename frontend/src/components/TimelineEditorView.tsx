@@ -30,6 +30,7 @@ import {
   type HeadlineConfig,
   type Job,
   type MotionGraphicItem,
+  type Project,
   type RetentionConfig,
   type RetentionVideoItem,
   type StylePack,
@@ -39,6 +40,7 @@ import { ASPECT_RATIO_PRESETS, getAspectPreset, type AspectRatioId } from '../co
 
 interface TimelineEditorViewProps {
   clips: Clip[]
+  projects?: Project[]
   jobs: Job[]
   presets: FinishingPresets | null
   stylePacks: StylePack[]
@@ -78,6 +80,7 @@ const NEON_PALETTES: Record<string, [string, string][]> = {
 
 export function TimelineEditorView({
   clips,
+  projects,
   jobs,
   presets,
   stylePacks,
@@ -89,6 +92,22 @@ export function TimelineEditorView({
     () => clips.find((c) => c.id === activeClipId) ?? clips[0] ?? null,
     [clips, activeClipId]
   )
+  const clipProject = useMemo(
+    () => (clip && projects ? projects.find((p) => p.id === clip.project_id) ?? null : null),
+    [clip, projects]
+  )
+  const hasLocalVideo = clipProject ? Boolean(clipProject.has_local_video) : true
+  const useRenderedVideo = Boolean(!hasLocalVideo && clip?.render_path)
+  const useYouTubeEmbed = Boolean(
+    !hasLocalVideo && !clip?.render_path && clipProject?.source_type === 'youtube' && clipProject?.youtube_id
+  )
+  const editorVideoSrc = clip
+    ? useRenderedVideo
+      ? clip.render_path!
+      : hasLocalVideo
+        ? `/api/projects/${clip.project_id}/stream`
+        : ''
+    : ''
 
   const [headline, setHeadline] = useState('')
   const [startTime, setStartTime] = useState(0)
@@ -440,24 +459,35 @@ export function TimelineEditorView({
         {/* Live Canvas */}
         <div className="lg:col-span-5 p-4 rounded-2xl bg-zinc-900/70 border border-zinc-800 flex flex-col items-center gap-3">
           <div
-            onClick={togglePlay}
-            className={`relative overflow-hidden rounded-xl bg-black border border-zinc-800 cursor-pointer ${preset.aspectClass} ${
-              aspectRatio === '16:9' ? 'w-full' : 'h-[420px]'
+            onClick={useYouTubeEmbed ? undefined : togglePlay}
+            className={`relative overflow-hidden rounded-xl bg-black border border-zinc-800 ${
+              useYouTubeEmbed ? 'w-full aspect-video' : `cursor-pointer ${preset.aspectClass} ${aspectRatio === '16:9' ? 'w-full' : 'h-[420px]'}`
             }`}
           >
-            {isSplitRetention ? (
+            {useYouTubeEmbed ? (
+              <iframe
+                key={`yt-${clipProject!.youtube_id}-${Math.floor(startTime)}-${Math.ceil(endTime)}`}
+                src={`https://www.youtube.com/embed/${clipProject!.youtube_id}?start=${Math.floor(startTime)}&end=${Math.ceil(endTime)}&autoplay=0&rel=0`}
+                title={clip.title}
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allowFullScreen
+                className="w-full h-full border-0"
+              />
+            ) : isSplitRetention ? (
               <div className="w-full h-full flex flex-col">
                 <div className="w-full overflow-hidden" style={{ height: `${splitTopPct}%` }}>
-                  <video
-                    ref={videoRef}
-                    src={`/api/projects/${clip.project_id}/stream`}
-                    onLoadedMetadata={() => {
-                      if (videoRef.current) videoRef.current.currentTime = startTime
-                    }}
-                    onTimeUpdate={handleTimeUpdate}
-                    playsInline
-                    className="w-full h-full object-cover"
-                  />
+                  {editorVideoSrc ? (
+                    <video
+                      ref={videoRef}
+                      src={editorVideoSrc}
+                      onLoadedMetadata={() => {
+                        if (videoRef.current && !useRenderedVideo) videoRef.current.currentTime = startTime
+                      }}
+                      onTimeUpdate={handleTimeUpdate}
+                      playsInline
+                      className="w-full h-full object-cover"
+                    />
+                  ) : null}
                 </div>
                 {retentionCfg.divider_style !== 'none' && (
                   <div
@@ -485,17 +515,21 @@ export function TimelineEditorView({
                   )}
                 </div>
               </div>
-            ) : (
+            ) : editorVideoSrc ? (
               <video
                 ref={videoRef}
-                src={`/api/projects/${clip.project_id}/stream`}
+                src={editorVideoSrc}
                 onLoadedMetadata={() => {
-                  if (videoRef.current) videoRef.current.currentTime = startTime
+                  if (videoRef.current && !useRenderedVideo) videoRef.current.currentTime = startTime
                 }}
                 onTimeUpdate={handleTimeUpdate}
                 playsInline
                 className="w-full h-full object-cover"
               />
+            ) : (
+              <div className="w-full h-full flex items-center justify-center p-4 text-center text-xs text-zinc-500">
+                No local source video. Render this clip to generate a local MP4 preview.
+              </div>
             )}
 
             {(layoutMode === 'split_gaming' || layoutMode === 'split_dual') && (

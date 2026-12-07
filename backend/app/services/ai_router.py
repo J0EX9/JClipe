@@ -9,6 +9,7 @@ from google import genai
 from google.genai import types
 
 from app.config import get_settings
+from app.services.job_logger import log_current_job
 
 
 def _is_retryable_error(exc: Exception) -> bool:
@@ -109,6 +110,7 @@ class AIRouter:
                     if json_mode:
                         _extract_json_payload(out)
                     print(f"[AIRouter] Succeeded with Gemini '{model}' (key #{idx})", flush=True)
+                    log_current_job(f"AI Router succeeded with Gemini '{model}' (key #{idx})")
                     return out
                 except Exception as exc:
                     last_error = exc
@@ -116,6 +118,7 @@ class AIRouter:
                         f"[AIRouter] Gemini '{model}' (key #{idx}) failed: {exc}",
                         flush=True,
                     )
+                    log_current_job(f"Gemini '{model}' (key #{idx}) failed: {exc}", level="warn")
                     if not _is_retryable_error(exc):
                         break
 
@@ -130,6 +133,7 @@ class AIRouter:
                 if json_mode:
                     _extract_json_payload(out)
                 print(f"[AIRouter] Succeeded with OpenRouter ({settings.openrouter_text_model})", flush=True)
+                log_current_job(f"AI Router succeeded with OpenRouter ({settings.openrouter_text_model})")
                 return out
             except Exception as exc:
                 last_error = exc

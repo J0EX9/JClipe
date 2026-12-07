@@ -87,3 +87,13 @@ def init_db() -> None:
             for col, ddl in w_migrations.items():
                 if col not in w_cols:
                     conn.execute(text(f"ALTER TABLE watchlists ADD COLUMN {col} {ddl}"))
+
+            j_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(jobs)")).fetchall()}
+            j_migrations = {
+                "current_stage": "VARCHAR(64) NOT NULL DEFAULT 'queued'",
+                "stage_detail": "VARCHAR(512)",
+                "logs_json": "JSON",
+            }
+            for col, ddl in j_migrations.items():
+                if col not in j_cols:
+                    conn.execute(text(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}"))

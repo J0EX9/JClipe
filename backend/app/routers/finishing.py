@@ -11,6 +11,7 @@ from app.config import ensure_directories, get_settings
 from app.database import get_db
 from app.services.audio_assets import auto_schedule_audio, list_audio_assets
 from app.services.caption_recommender import compute_caption_recommendations
+from app.services.caption_styles import list_caption_styles
 from app.services.finishing_ai import (
     extract_style_pack_from_image,
     schedule_contextual_emojis,
@@ -21,6 +22,15 @@ from app.services.finishing_ai import (
 from app.services.finishing_presets import CAPTION_PRESETS, MOTION_GRAPHIC_TEMPLATES
 
 router = APIRouter(prefix="/api", tags=["finishing"])
+
+
+@router.get("/caption-styles")
+def get_caption_styles():
+    """Return the 23 Caption Studio presets + 'auto' mode metadata."""
+    return {
+        "default": "auto",
+        "styles": list_caption_styles(),
+    }
 
 
 @router.get("/finishing/presets")

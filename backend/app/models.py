@@ -1,7 +1,7 @@
 """SQLite ORM models for JClipe Local-First AI Clipping & Business OS."""
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, JSON, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -265,6 +265,9 @@ class Job(Base):
     job_type: Mapped[str] = mapped_column(String(64), nullable=False)  # ingest | transcribe | analyze | render | watchlist_poll
     status: Mapped[str] = mapped_column(String(32), default="queued")  # queued | processing | completed | failed
     progress: Mapped[float] = mapped_column(Float, default=0.0)
+    current_stage: Mapped[str] = mapped_column(String(64), default="queued")
+    stage_detail: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    logs_json: Mapped[Optional[list[dict[str, Any]]]] = mapped_column(JSON, nullable=True)
     project_id: Mapped[Optional[int]] = mapped_column(ForeignKey("projects.id", ondelete="SET NULL"), nullable=True)
     clip_id: Mapped[Optional[int]] = mapped_column(ForeignKey("clips.id", ondelete="SET NULL"), nullable=True)
     payload_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)

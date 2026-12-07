@@ -196,6 +196,7 @@ export default function App() {
               projects={projects}
               clips={clips}
               jobs={jobs}
+              health={health}
               stylePacks={stylePacks}
               selectedProjectId={selectedProjectId}
               onSelectProject={setSelectedProjectId}
@@ -210,6 +211,7 @@ export default function App() {
           {activeTab === 'editor' && (
             <TimelineEditorView
               clips={clips}
+              projects={projects}
               jobs={jobs}
               presets={finishingPresets}
               stylePacks={stylePacks}

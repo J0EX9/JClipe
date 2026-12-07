@@ -1,8 +1,11 @@
 """Pydantic v2 schemas for API requests and responses."""
 
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Optional
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, computed_field
+
+from app.services.ingestion import extract_youtube_id
 
 
 class ORMBase(BaseModel):
@@ -32,6 +35,18 @@ class ProjectRead(ORMBase):
     status: str
     campaign_id: Optional[int] = None
     created_at: datetime
+
+    @computed_field
+    @property
+    def youtube_id(self) -> Optional[str]:
+        if self.source_type == "youtube" and self.source_url:
+            return extract_youtube_id(self.source_url)
+        return None
+
+    @computed_field
+    @property
+    def has_local_video(self) -> bool:
+        return bool(self.file_path and Path(self.file_path).exists())
 
 
 class ClipRead(ORMBase):
@@ -160,6 +175,8 @@ class JobRead(ORMBase):
     job_type: str
     status: str
     progress: float
+    current_stage: str = "queued"
+    stage_detail: Optional[str] = None
     project_id: Optional[int] = None
     clip_id: Optional[int] = None
     error_message: Optional[str] = None

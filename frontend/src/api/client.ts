@@ -11,6 +11,13 @@ export interface HealthStatus {
     pro: string
   }
   transcription_provider: string
+  providers?: {
+    deepgram: boolean
+    whisper_cpp: boolean
+    groq: boolean
+    faster_whisper: boolean
+  }
+  gameplay_assets_count?: number
 }
 
 export interface Project {
@@ -19,6 +26,8 @@ export interface Project {
   source_type: string
   source_url: string | null
   file_path: string | null
+  youtube_id?: string | null
+  has_local_video?: boolean
   duration_seconds: number
   language: string
   aspect_ratio: AspectRatioId
@@ -166,12 +175,22 @@ export interface Job {
   job_type: string
   status: string
   progress: number
+  current_stage?: string
+  stage_detail?: string | null
   project_id: number | null
   clip_id: number | null
   error_message: string | null
   source_minutes: number
   processing_seconds: number
   created_at: string
+}
+
+export interface JobLogEntry {
+  seq: number
+  ts: string
+  level: string
+  stage: string
+  message: string
 }
 
 export async function fetchHealth(): Promise<HealthStatus> {
@@ -183,6 +202,15 @@ export async function fetchHealth(): Promise<HealthStatus> {
 export async function listProjects(): Promise<Project[]> {
   const res = await fetch('/api/projects')
   if (!res.ok) throw new Error('Failed to load projects')
+  return res.json()
+}
+
+export async function deleteProject(projectId: number): Promise<{ status: string; project_id: number }> {
+  const res = await fetch(`/api/projects/${projectId}`, { method: 'DELETE' })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Failed to delete project' }))
+    throw new Error(err.detail || 'Failed to delete project')
+  }
   return res.json()
 }
 
@@ -201,11 +229,13 @@ export async function ingestProject(formData: FormData): Promise<{ project: Proj
 export async function retranscribeProject(
   projectId: number,
   language?: string,
-  proofread = true
+  proofread = true,
+  transcriptionProvider = 'auto'
 ): Promise<{ project: Project; job: Job }> {
   const fd = new FormData()
   if (language) fd.append('language', language)
   fd.append('proofread', String(proofread))
+  fd.append('transcription_provider', transcriptionProvider)
   const res = await fetch(`/api/projects/${projectId}/retranscribe`, {
     method: 'POST',
     body: fd,
@@ -282,8 +312,73 @@ export async function updateClip(
   return res.json()
 }
 
-export async function exportClip(clipId: number, aspectRatio?: AspectRatioId): Promise<Job> {
-  const qs = aspectRatio ? `?aspect_ratio=${encodeURIComponent(aspectRatio)}` : ''
+export interface CaptionStylePreset {
+  id: string
+  name: string
+  description: string
+  font_family: string
+  font_size: number
+  primary_color: string
+  active_color: string
+  outline_color: string
+  outline_width: number
+  shadow_depth: number
+  border_style: number
+  bg_color: string
+  animation: string
+  word_rainbow: string[]
+  color_cycle: string[]
+  karaoke: boolean
+  uppercase: boolean
+  letter_spacing: number
+  glow_default: boolean
+  rtl_font: string
+  rtl_em_ratio: number
+}
+
+export type FramingMode =
+  | 'smart_framing'
+  | 'face_track'
+  | 'blurred_backdrop'
+  | 'letterbox'
+  | 'variety_pack'
+  | 'split_gameplay'
+
+export interface CaptionStudioOptions {
+  caption_style: string
+  caption_position: 'middle' | 'lower' | 'bottom'
+  caption_glow: boolean
+  caption_emoji: boolean
+  headline_text: string
+  headline_style: 'none' | 'native' | 'bold_bar'
+  headline_color: string
+  framing?: FramingMode
+}
+
+export async function fetchCaptionStyles(): Promise<{ default: string; styles: CaptionStylePreset[] }> {
+  const res = await fetch('/api/caption-styles')
+  if (!res.ok) throw new Error('Failed to load caption styles')
+  return res.json()
+}
+
+export async function exportClip(
+  clipId: number,
+  aspectRatio?: AspectRatioId,
+  captionOptions?: Partial<CaptionStudioOptions>
+): Promise<Job> {
+  const params = new URLSearchParams()
+  if (aspectRatio) params.set('aspect_ratio', aspectRatio)
+  if (captionOptions) {
+    if (captionOptions.caption_style) params.set('caption_style', captionOptions.caption_style)
+    if (captionOptions.caption_position) params.set('caption_position', captionOptions.caption_position)
+    if (captionOptions.caption_glow !== undefined) params.set('caption_glow', String(captionOptions.caption_glow))
+    if (captionOptions.caption_emoji !== undefined) params.set('caption_emoji', String(captionOptions.caption_emoji))
+    if (captionOptions.headline_text !== undefined) params.set('headline_text', captionOptions.headline_text)
+    if (captionOptions.headline_style) params.set('headline_style', captionOptions.headline_style)
+    if (captionOptions.headline_color) params.set('headline_color', captionOptions.headline_color)
+    if (captionOptions.framing) params.set('framing', captionOptions.framing)
+  }
+  const qs = params.toString() ? `?${params.toString()}` : ''
   const res = await fetch(`/api/clips/${clipId}/export${qs}`, { method: 'POST' })
   if (!res.ok) throw new Error('Failed to queue clip export')
   return res.json()
@@ -622,6 +717,19 @@ export async function getSettingsStatus(): Promise<SettingsStatus> {
 
 export async function cancelJob(jobId: number): Promise<void> {
   await fetch(`/api/jobs/${jobId}/cancel`, { method: 'POST' })
+}
+
+export async function fetchJobLogs(jobId: number): Promise<{
+  job_id: number
+  status: string
+  current_stage: string
+  stage_detail: string | null
+  progress: number
+  logs: JobLogEntry[]
+}> {
+  const res = await fetch(`/api/jobs/${jobId}/logs`)
+  if (!res.ok) throw new Error('Failed to load job logs')
+  return res.json()
 }
 
 export async function batchClipAction(clipIds: number[], action: string, value?: unknown): Promise<any> {

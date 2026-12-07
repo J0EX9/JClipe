@@ -8,10 +8,17 @@ from typing import Any
 
 from app.config import ensure_directories, get_settings
 from app.services.aspect_ratios import resolve_aspect_ratio
+from app.services.ass_renderer import (
+    escape_ffmpeg_filter_path,
+    get_bundled_fonts_dir,
+    is_caption_studio_preset,
+    write_ass_subtitle_file,
+)
 from app.services.audio_assets import resolve_asset_path
 from app.services.hw_encoder import get_video_encoder_args
 from app.services.overlay_renderer import render_transparent_overlay_mov
-from app.services.reframer import render_reframed_clip
+from app.services.process_control import run_cancellable_subprocess
+from app.services.reframer import get_gameplay_assets, render_reframed_clip
 from app.services.retention_library import resolve_retention_path
 
 
@@ -49,6 +56,9 @@ def render_finished_clip(
             # Graceful fallback if ./assets/retention/ is empty
             layout_mode = "auto"
 
+    framing = str(timeline.get("framing") or "smart_framing")
+    clip_index = int(timeline.get("clip_index") or 0)
+
     # 1. Base reframed video with zoom keyframes + face-safe headline Y
     base_mp4, face_safe_y = render_reframed_clip(
         source_path=source_path,
@@ -60,24 +70,55 @@ def render_finished_clip(
         layout_mode=layout_mode,
         facecam_corner=facecam_corner,
         split_ratio=split_ratio,
+        framing=framing,
+        clip_index=clip_index,
     )
 
-    # 2. Transparent Playwright overlay (if captions, headline, motion graphics, or emojis exist)
-    has_visuals = bool(
-        headline
-        or timeline.get("captions")
-        or timeline.get("motion_graphics")
-        or (timeline.get("emojis_enabled", True) and timeline.get("emojis"))
+    # 2. Captions & Headline: ASS Subtitle Engine (23 presets + RTL + fontsdir) or Playwright Overlay
+    use_ass = is_caption_studio_preset(timeline)
+    ass_path: Path | None = None
+    if use_ass and (
+        timeline.get("captions")
+        or (timeline.get("headline_style") in ("native", "bold_bar") and (timeline.get("headline_text") or headline))
+    ):
+        hl_text = str(timeline.get("headline_text") if timeline.get("headline_text") is not None else headline or "")
+        hl_style = str(timeline.get("headline_style") or ("native" if hl_text.strip() else "none"))
+        cap_pos = str(timeline.get("caption_position") or "lower")
+        if framing == "split_gameplay" and get_gameplay_assets():
+            cap_pos = "middle"
+        ass_path = write_ass_subtitle_file(
+            captions=timeline.get("captions") or [],
+            width=preset.width,
+            height=preset.height,
+            style_id=timeline.get("caption_style") or timeline.get("caption_preset") or "auto",
+            caption_position=cap_pos,
+            caption_glow=bool(timeline.get("caption_glow", False)),
+            caption_emoji=bool(timeline.get("caption_emoji", False)),
+            headline_text=hl_text,
+            headline_style=hl_style,
+            headline_color=str(timeline.get("headline_color") or "#FFE000"),
+            duration=duration,
+        )
+
+    has_playwright_visuals = (
+        bool(timeline.get("motion_graphics"))
+        if use_ass
+        else bool(
+            headline
+            or timeline.get("captions")
+            or timeline.get("motion_graphics")
+            or (timeline.get("emojis_enabled", True) and timeline.get("emojis"))
+        )
     )
     overlay_mov: Path | None = None
-    if has_visuals:
+    if has_playwright_visuals:
         overlay_mov = render_transparent_overlay_mov(
             width=preset.width,
             height=preset.height,
             duration=duration,
             aspect_ratio=preset.id,
-            headline=headline,
-            timeline=timeline,
+            headline="" if use_ass else headline,
+            timeline={**timeline, "captions": [], "emojis": []} if use_ass else timeline,
             auto_face_safe_y=face_safe_y,
             layout_mode=layout_mode,
         )
@@ -163,6 +204,16 @@ def render_finished_clip(
     else:
         v_map = base_v_label
 
+    if ass_path is not None:
+        ass_escaped = escape_ffmpeg_filter_path(ass_path)
+        fonts_dir = get_bundled_fonts_dir()
+        if fonts_dir is not None:
+            fonts_escaped = escape_ffmpeg_filter_path(fonts_dir)
+            filter_parts.append(f"{v_map}ass='{ass_escaped}':fontsdir='{fonts_escaped}'[vsub]")
+        else:
+            filter_parts.append(f"{v_map}ass='{ass_escaped}'[vsub]")
+        v_map = "[vsub]"
+
     # Audio mixing + ducking + loudnorm
     audio_labels = ["[speech]"]
     filter_parts.append(f"[{speech_idx}:a]aresample=48000[speech]")
@@ -210,12 +261,14 @@ def render_finished_clip(
     ]
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        res = run_cancellable_subprocess(cmd, text=True, timeout=600)
         if res.returncode != 0:
             raise RuntimeError(f"Finishing FFmpeg composite failed: {res.stderr[-700:]}")
     finally:
         base_mp4.unlink(missing_ok=True)
         if overlay_mov is not None:
             overlay_mov.unlink(missing_ok=True)
+        if ass_path is not None:
+            ass_path.unlink(missing_ok=True)
 
     return final_mp4
